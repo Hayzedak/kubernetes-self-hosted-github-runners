@@ -1,176 +1,126 @@
-# GitHub Actions Runner Controller (ARC) on kubernets Setup Guide
+# Self-hosted GitHub Actions runners on Kubernetes (ARC)
 
-This guide walks through setting up the GitHub Actions Runner Controller (ARC) on kubernetes.
+[![ci](https://github.com/Hayzedak/kubernetes-self-hosted-github-runners/actions/workflows/ci.yml/badge.svg)](https://github.com/Hayzedak/kubernetes-self-hosted-github-runners/actions/workflows/ci.yml)
+
+Autoscaling, ephemeral GitHub Actions runners on any Kubernetes cluster, using
+**Actions Runner Controller (ARC) with runner scale sets**, the mode GitHub
+develops and supports. Each job gets a fresh pod that is deleted when the job
+ends, and the pool scales to zero when nothing is queued.
+
+```mermaid
+flowchart LR
+  gh[GitHub org<br/>queued jobs] -- long poll --> listener[Listener pod<br/>arc-systems]
+  listener -- desired runners --> ctrl[ARC controller]
+  ctrl -- creates / deletes --> pods[Ephemeral runner pods<br/>arc-runners]
+  pods -- register, run one job, exit --> gh
+```
+
+| Path | What |
+|---|---|
+| [`scale-set/`](scale-set/) | Helm values for the controller and one runner scale set, plus `install.sh` |
+| [`examples/workflow.yml`](examples/workflow.yml) | A workflow that runs on the scale set |
+| [`legacy/`](legacy/) | The original community-mode setup (`actions.summerwind.dev`), kept for reference |
+
+## Why runner scale sets
+
+- **Ephemeral runners**: one job per pod, so no state, credentials or caches leak from one job to the next.
+- **Scale to zero**: `minRunners: 0`, `maxRunners: 5`. The listener asks GitHub for the queue length
+  directly (no webhook, no polling of the REST API), so scale-up starts within seconds.
+- **GitHub App auth** instead of a personal access token: scoped to the org, not tied to a
+  person, short-lived installation tokens, higher API rate limits.
+- **Supported**: the `actions.summerwind.dev` CRDs in `legacy/` are the older community mode;
+  new features land in scale sets only.
 
 ## Prerequisites
 
-- [Minikube](https://minikube.sigs.k8s.io/docs/start/)
-- [kubectl](https://kubernetes.io/docs/tasks/tools/)
-- GitHub account
+- A Kubernetes cluster (kind, minikube, EKS, AKS, GKE) and `kubectl`, Helm 3.8+
+- A GitHub organization you administer
 
-## 1. GitHub Configuration
+## 1. Create a GitHub App
 
-### 1.1 Create a GitHub Organization
+Org **Settings → Developer settings → GitHub Apps → New GitHub App**:
 
-1. Log into GitHub
-2. Click the '+' icon in the top-right corner
-3. Select "New organization"
-4. Choose the free plan
-5. Fill in the organization details and create
+- Homepage URL: anything (for example this repo); **Webhook**: untick *Active*
+- **Organization permissions → Self-hosted runners: Read and write**
+- Create it, note the **App ID**, generate a **private key** (`.pem`), then **Install App** on
+  the org. The installation ID is the number at the end of the installation page URL.
 
-### 1.2 Generate a Fine-Grained Personal Access Token
+<details>
+<summary>Using a personal access token instead (quick tests only)</summary>
 
-1. Go to GitHub Settings > Developer settings > Personal access tokens
-2. Click on "Fine-grained tokens"
-3. Click "Generate new token"
-4. Configure the token:
-   - Name: "ARC Access Token" (or your preferred name)
-   - Expiration: Set as needed
-   - Description: Optional, but recommended
-   - Resource owner: Select your newly created organization
-   - Repository access: "All repositories" (or select specific ones)
-   - Permissions:
-     - Repository permissions:
-       - Actions: Read and Write
-       - Administration: Read and Write
-       - Contents: Read and Write
-       - Metadata: Read-only (auto-selected)
-     - Organization permissions:
-       - Self-hosted runners: Read and Write
-5. Generate and immediately copy the token
+A fine-grained PAT with org permission *Self-hosted runners: Read and write* works too. Create the
+secret with `--from-literal=github_token=...` instead of the three `github_app_*` keys.
+PATs belong to a person and expire, so prefer the App for anything shared.
+</details>
 
-## 2. Minikube Setup
+## 2. Install
 
-### 1. Start Minikube:
-
-```
-minikube start
+```bash
+# Point githubConfigUrl in scale-set/runner-set-values.yaml at your org first
+export GITHUB_APP_ID=123456
+export GITHUB_APP_INSTALLATION_ID=7890123
+export GITHUB_APP_PRIVATE_KEY_FILE=~/Downloads/my-arc-app.private-key.pem
+./scale-set/install.sh
 ```
 
-### 2. Verify Minikube status:
+The script installs the controller (`arc-systems`), creates the App secret in `arc-runners` from
+your environment (never from a file in Git), and installs the `k8s-runners` scale set. ARC is
+pinned to chart version `0.15.1` and the runner image to `2.339.1`.
 
-```
-minikube status
-```
+Check it:
 
-## 3. Install cert-manager
-
-cert-manager is a prerequisite for ARC.
-
-```
-kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.11.0/cert-manager.yaml
-kubectl wait --for=condition=Ready pods -n cert-manager --all --timeout=60s
+```bash
+kubectl -n arc-systems get pods          # controller + k8s-runners-...-listener
+kubectl -n arc-runners get pods -w        # runner pods appear when jobs are queued
 ```
 
-## 4. Install Actions Runner Controller
+The scale set also shows up under org **Settings → Actions → Runners**.
 
-### 4.1 Install ARC using kubectl
+## 3. Use it
 
-```
-kubectl create -f https://github.com/actions/actions-runner-controller/releases/download/v0.25.2/actions-runner-controller.yaml
-```
-
-### 4.2 Create Secret for GitHub Token
-
-```
-kubectl create secret generic controller-manager \
-    -n actions-runner-system \
-    --from-literal=github_token=YOUR_FINE_GRAINED_TOKEN
-```
-
-Replace `YOUR_FINE_GRAINED_TOKEN` with your actual token.
-
-### 4.3 Verify Installation
-
-```
-kubectl get pods -n actions-runner-system
-```
-
-## 5. Create a Runner Deployment
-
-Create a file named `runner-deployment.yaml`:
-
-```
-apiVersion: actions.summerwind.dev/v1alpha1
-kind: RunnerDeployment
-metadata:
-  name: hng-runnerdeploy
-spec:
-  replicas: 1
-  template:
-    spec:
-      organization: "hayzed-org"
-      labels:
-        - self-hosted
-        - linux
-        - x64
----
-apiVersion: actions.summerwind.dev/v1alpha1
-kind: HorizontalRunnerAutoscaler
-metadata:
-  name: hng-runner-autoscaler
-spec:
-  scaleTargetRef:
-    name: example-runnerdeploy
-  minReplicas: 1
-  maxReplicas: 5
-  metrics:
-  - type: TotalNumberOfQueuedAndInProgressWorkflowRuns
-    repositoryNames:
-    - hayzed-org/boilerplate_golang_web
-```       
-
-Replace YOUR_GITHUB_ORG with your GitHub organization name, also make sure to replace the org name and repo name to yours.
-
-
-Apply the deployment:
-
-```
-kubectl apply -f runner-deployment.yaml
-```
-
-## 6. Verify Runner Registration
-
-Check runner pods:
-
-```
-kubectl get pods -n actions-runner-system
-```
-
-## 7. Using Your Self-Hosted Runner
-In your GitHub Actions workflow YAML in your specified org repo, specify the runner:
-
-```
+```yaml
 jobs:
   build:
-    runs-on: self-hosted
+    runs-on: k8s-runners   # = runnerScaleSetName
 ```
 
-8. Troubleshooting
+See [`examples/workflow.yml`](examples/workflow.yml). Queue a run and watch a pod get created,
+run the job, and disappear.
 
-Check ARC logs:
+## Security notes
 
+- Runner pods run as a non-root user with no privilege escalation and all capabilities dropped,
+  under a service account with no permissions.
+- There's no Docker-in-Docker by default. Jobs that need `services:` or container actions need
+  `containerMode: dind` (a privileged sidecar: only on dedicated nodes) or `containerMode: kubernetes`
+  (each job container becomes its own pod). Pick per scale set; see the comment in
+  `runner-set-values.yaml`.
+- Use **runner groups** to limit which repositories can target a scale set, and never point
+  self-hosted runners at public repositories, where any fork PR could run code on them.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| No listener pod | `kubectl -n arc-systems logs deploy/arc-gha-rs-controller`. Usually a wrong `githubConfigUrl` or a secret key name. |
+| Listener `401/403` | The App isn't installed on the org, or is missing *Self-hosted runners: Read and write*. |
+| Jobs stay queued | `runs-on` must equal `runnerScaleSetName`; the repo must be allowed by the runner group. |
+| Pods `Pending` | Not enough CPU/memory for the runner's requests (500m / 1Gi). |
+
+## Cleanup
+
+```bash
+helm -n arc-runners uninstall k8s-runners   # first: lets ARC deregister the scale set
+helm -n arc-systems uninstall arc
+kubectl delete namespace arc-runners arc-systems
 ```
-kubectl logs -n actions-runner-system deployment/controller-manager
-```
 
-Describe runner pods:
+## CI
 
-```
-kubectl describe pods -n actions-runner-system
-```
+Every push lints the YAML and shell, renders both charts with this repo's values
+(`helm template` against the pinned chart version), and validates the output plus the legacy
+manifests with `kubeconform` against Kubernetes 1.35 and the ARC CRD schemas.
 
-Check runners:
+## License
 
-```
-kubectl get runners
-```
-
-9. Cleanup
-
-To uninstall ARC:
-
-```
-kubectl delete -f https://github.com/actions/actions-runner-controller/releases/download/v0.25.2/actions-runner-controller.yaml
-kubectl delete namespace actions-runner-system
-```
+[MIT](LICENSE)

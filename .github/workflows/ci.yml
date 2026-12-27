@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ARC_VERSION: "0.15.1"
+  KUBECONFORM_VERSION: v0.8.0
+  KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+  # CRD schemas (ARC, legacy summerwind ARC) from a pinned catalog commit
+  CRDS_CATALOG: https://raw.githubusercontent.com/datreeio/CRDs-catalog/949aa8790a8382b195262b7b0655f7c91989fb62
+
+jobs:
+  lint:
+    name: yamllint / shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: yamllint
+        run: yamllint --strict .
+      - name: shellcheck
+        run: shellcheck scale-set/*.sh
+
+  render:
+    name: helm template + kubeconform
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install kubeconform
+        run: |
+          curl -sSLf -o /tmp/kubeconform.tgz \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  /tmp/kubeconform.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/kubeconform.tgz -C /usr/local/bin kubeconform
+
+      - name: Render the charts with this repo's values
+        # Catches values the pinned chart version doesn't accept (the scale set chart
+        # validates its values at render time)
+        run: |
+          charts=oci://ghcr.io/actions/actions-runner-controller-charts
+          mkdir -p rendered
+          helm template arc "${charts}/gha-runner-scale-set-controller" --version "${ARC_VERSION}" \
+            -n arc-systems -f scale-set/controller-values.yaml > rendered/controller.yaml
+          helm template k8s-runners "${charts}/gha-runner-scale-set" --version "${ARC_VERSION}" \
+            -n arc-runners -f scale-set/runner-set-values.yaml > rendered/runner-set.yaml
+
+      - name: Controller and runner set reference the same service account
+        run: |
+          grep -q 'serviceAccountName: arc-gha-rs-controller' rendered/controller.yaml
+          grep -q 'name: arc-gha-rs-controller' scale-set/runner-set-values.yaml
+
+      - name: kubeconform (Kubernetes 1.35 + CRDs)
+        run: |
+          kubeconform -strict -summary -kubernetes-version 1.35.0 \
+            -schema-location default \
+            -schema-location "${CRDS_CATALOG}/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
+            rendered/ legacy/
