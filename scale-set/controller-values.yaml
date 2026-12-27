@@ -1,0 +1,17 @@
+# Values for the ARC controller chart (gha-runner-scale-set-controller).
+# One controller per cluster; it manages every runner scale set.
+replicaCount: 1
+
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {memory: 512Mi}
+
+# Prometheus metrics for the controller and listeners (scrape :8080/metrics)
+metrics:
+  controllerManagerAddr: ":8080"
+  listenerAddr: ":8080"
+  listenerEndpoint: "/metrics"
+
+flags:
+  logLevel: "info"
+  logFormat: "json"

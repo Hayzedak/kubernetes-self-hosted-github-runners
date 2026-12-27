@@ -1,0 +1,12 @@
+# Copy into .github/workflows/ of a repository in the organization.
+name: runs-on-kubernetes
+on: [workflow_dispatch]
+jobs:
+  hello:
+    # The runner scale set name from scale-set/runner-set-values.yaml
+    runs-on: k8s-runners
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          echo "Running in pod $(hostname) on Kubernetes"
+          uname -a

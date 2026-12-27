@@ -1,0 +1,41 @@
+# Values for one runner scale set (gha-runner-scale-set). Workflows use it with
+#   runs-on: k8s-runners
+# Each job gets a fresh, ephemeral runner pod that is deleted when the job ends.
+
+# Organization (or repository) the runners register with
+githubConfigUrl: "https://github.com/hayzed-org"
+
+# Credentials live in a Secret created outside Helm (see install.sh), never in values.
+# Preferred: a GitHub App (github_app_id, github_app_installation_id, github_app_private_key).
+githubConfigSecret: arc-github-app
+
+runnerScaleSetName: k8s-runners
+# Scale to zero when idle; at most 5 concurrent jobs
+minRunners: 0
+maxRunners: 5
+
+# Must match the controller release (install.sh installs it as "arc" in arc-systems)
+controllerServiceAccount:
+  namespace: arc-systems
+  name: arc-gha-rs-controller
+
+template:
+  spec:
+    securityContext:
+      fsGroup: 1001 # the runner user's group, so the work volume is writable
+    containers:
+      - name: runner
+        # Pinned instead of :latest, so every runner runs the same, known version
+        image: ghcr.io/actions/actions-runner:2.339.1
+        command: ["/home/runner/run.sh"]
+        resources:
+          requests: {cpu: 500m, memory: 1Gi}
+          limits: {memory: 4Gi}
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1001
+          allowPrivilegeEscalation: false
+          capabilities: {drop: ["ALL"]}
+# No containerMode: jobs run directly in the runner container, with no privileged
+# Docker-in-Docker sidecar. Jobs that need `services:` or container actions need
+# containerMode "dind" (privileged) or "kubernetes" (a pod per job container).
