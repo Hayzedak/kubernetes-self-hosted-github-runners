@@ -1,0 +1,31 @@
+# LEGACY: community-mode ARC (actions.summerwind.dev), kept for reference.
+# New setups should use the runner scale sets in ../scale-set (GitHub's supported mode).
+apiVersion: actions.summerwind.dev/v1alpha1
+kind: RunnerDeployment
+metadata:
+  name: hng-runnerdeploy
+spec:
+  replicas: 1
+  template:
+    spec:
+      organization: "hayzed-org"
+      labels:
+        - self-hosted
+        - linux
+        - x64
+---
+apiVersion: actions.summerwind.dev/v1alpha1
+kind: HorizontalRunnerAutoscaler
+metadata:
+  name: hng-runner-autoscaler
+spec:
+  scaleTargetRef:
+    # Must name the RunnerDeployment above (was "example-runnerdeploy", so the
+    # autoscaler never found its target and runners never scaled)
+    name: hng-runnerdeploy
+  minReplicas: 1
+  maxReplicas: 5
+  metrics:
+    - type: TotalNumberOfQueuedAndInProgressWorkflowRuns
+      repositoryNames:
+        - hayzed-org/boilerplate_golang_web
